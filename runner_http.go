@@ -34,9 +34,14 @@ func runHTTP(ctx context.Context, newHandlerFn func(context.Context, *slog.Logge
 	mux.Handle("/", dispatchReq(logger, handler))
 
 	s := &http.Server{
-		Addr:           fmt.Sprintf(":%d", port()),
-		Handler:        mux,
-		MaxHeaderBytes: mb,
+		Addr:              fmt.Sprintf(":%d", port()),
+		Handler:           mux,
+		MaxHeaderBytes:    mb,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// WriteTimeout is deliberately unset: it would include handler run time
+		// and cut off long-running functions.
 	}
 	go func() {
 		select {
@@ -60,7 +65,8 @@ func runHTTP(ctx context.Context, newHandlerFn func(context.Context, *slog.Logge
 func dispatchReq(logger *slog.Logger, handler Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		defer func() {
-			if n, err := io.Copy(io.Discard, req.Body); err != nil {
+			// A MaxBytesError here means the body was already rejected as too large.
+			if n, err := io.Copy(io.Discard, req.Body); err != nil && !errors.As(err, new(*http.MaxBytesError)) {
 				logger.Error("failed to drain request body", "err", err.Error(), "bytes_drained", n)
 			}
 			if err := req.Body.Close(); err != nil {
@@ -79,7 +85,11 @@ func dispatchReq(logger *slog.Logger, handler Handler) http.Handler {
 				}
 			}()
 			logger.Error("failed to create request", "err", err)
-			writeErr := writeResponse(logger, w, ErrResp(APIError{Code: http.StatusInternalServerError, Message: "unable to process incoming request"}))
+			apiErr := APIError{Code: http.StatusInternalServerError, Message: "unable to process incoming request"}
+			if errors.As(err, new(*http.MaxBytesError)) || errors.Is(err, multipart.ErrMessageTooLarge) {
+				apiErr = APIError{Code: http.StatusRequestEntityTooLarge, Message: "request body too large"}
+			}
+			writeErr := writeResponse(logger, w, ErrResp(apiErr))
 			if writeErr != nil {
 				logger.Error("failed to write failed request response", "err", writeErr)
 			}
@@ -186,6 +196,13 @@ func reqMetaToRequest(r reqMeta, body io.Reader) Request {
 }
 
 func fromMultipartReq(req *http.Request) (reqMeta, io.ReadCloser, error) {
+	// Cap the multipart body; JSON bodies have their own (smaller) cap in fromJSONReq.
+	req.Body = http.MaxBytesReader(nil, req.Body, 100*mb)
+	// Parse explicitly; FormValue would silently drop the error.
+	if err := req.ParseMultipartForm(32 * mb); err != nil {
+		return reqMeta{}, nil, fmt.Errorf("failed to parse multipart form: %w", err)
+	}
+
 	meta := req.FormValue("meta")
 	if meta == "" {
 		return reqMeta{}, nil, errors.New("no meta field provided in multipart form submission")
