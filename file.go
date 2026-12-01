@@ -76,25 +76,28 @@ func CompressGzip(file File) File {
 type compressorGzip struct {
 	rc io.ReadCloser
 	pr *io.PipeReader
+	pw *io.PipeWriter
+	gw *gzip.Writer
 
-	pwClosed bool
-	pw       *io.PipeWriter
-	gwClosed bool
-	gw       *gzip.Writer
-
-	mu       sync.Mutex
-	started  atomic.Int32
-	closeErr error
-	copyErr  error
+	started atomic.Int32
+	// done is closed once compressInput has returned (or will never run);
+	// copyErr is only safe to read after that.
+	done    chan struct{}
+	copyErr error
 }
+
+// errCompressorClosed unblocks compressInput when Close is called before the
+// compressed stream has been fully read.
+var errCompressorClosed = errors.New("gzip compressor closed")
 
 func newCompressorGzip(rc io.ReadCloser) *compressorGzip {
 	pr, pw := io.Pipe()
 	return &compressorGzip{
-		rc: rc,
-		pw: pw,
-		pr: pr,
-		gw: gzip.NewWriter(pw),
+		rc:   rc,
+		pw:   pw,
+		pr:   pr,
+		gw:   gzip.NewWriter(pw),
+		done: make(chan struct{}),
 	}
 }
 
@@ -106,34 +109,41 @@ func (c *compressorGzip) Read(p []byte) (int, error) {
 }
 
 func (c *compressorGzip) compressInput() {
-	defer func() {
-		c.gwClosed, c.pwClosed = true, true
-		err := c.pw.CloseWithError(c.gw.Close())
-		c.mu.Lock()
-		c.closeErr = err
-		c.mu.Unlock()
-	}()
-	if _, err := io.Copy(c.gw, c.rc); err != nil && !errors.Is(err, io.EOF) {
-		c.mu.Lock()
-		c.copyErr = err
-		c.mu.Unlock()
+	defer close(c.done)
+	// On a copy error, skip writing the gzip footer and hand the error to the
+	// reader so a truncated stream never looks like a clean EOF.
+	_, err := io.Copy(c.gw, c.rc)
+	if err == nil {
+		err = c.gw.Close()
 	}
+	c.copyErr = err
+	_ = c.pw.CloseWithError(err)
 }
 
 func (c *compressorGzip) Close() error {
-	c.mu.Lock()
-	errs := []error{c.closeErr, c.copyErr}
-	c.mu.Unlock()
-	if !c.gwClosed {
-		errs = append(errs, c.gw.Close())
-	}
-	if !c.pwClosed {
-		errs = append(errs, c.pw.Close())
+	var finished bool
+	select {
+	case <-c.done:
+		finished = true
+	default:
 	}
 
-	errs = append(errs, c.rc.Close(), c.pr.Close())
+	// Closing pr fails pending/future pipe writes and closing rc unblocks a
+	// pending source read, so compressInput always returns and only it ever
+	// touches gw and pw.
+	_ = c.pr.CloseWithError(errCompressorClosed)
+	rcErr := c.rc.Close()
 
-	return errors.Join(errs...)
+	if c.started.CompareAndSwap(0, 1) {
+		close(c.done)
+	}
+	<-c.done
+
+	// A copy error caused by this Close aborting the stream is expected.
+	if !finished {
+		return rcErr
+	}
+	return errors.Join(c.copyErr, rcErr)
 }
 
 func normalizeContentType(filename string) string {
