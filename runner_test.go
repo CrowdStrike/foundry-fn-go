@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1160,11 +1162,16 @@ integer: 1`,
 
 					fdk.EqualVals(t, "application/json", got.ContentType)
 					fdk.EqualVals(t, "gzip", got.Encoding)
-					fdk.EqualVals(t, "H/NpL40Xq6xIVeD5ZOizqzXJzqRRYD4/a9cRG+0dAr0=", got.SHA256)
-					fdk.EqualVals(t, 49, got.Size)
 
 					wantFilename := filepath.Join(tmp, "third_file.json")
 					fdk.EqualVals(t, wantFilename, got.Filename)
+
+					// compressed bytes vary across Go versions, so compare against what was written
+					written, err := os.ReadFile(got.Filename)
+					mustNoErr(t, err)
+					sum := sha256.Sum256(written)
+					fdk.EqualVals(t, base64.StdEncoding.EncodeToString(sum[:]), got.SHA256)
+					fdk.EqualVals(t, len(written), got.Size)
 					equalGzipFiles(t, got.Filename, `{"dodgers":"reallystank"}`)
 				},
 			},
@@ -1434,7 +1441,7 @@ func equalFiles(t testing.TB, filename string, want string) {
 
 	err = f.Close()
 	if err != nil {
-		t.Errorf("failed to close file: " + err.Error())
+		t.Errorf("failed to close file: %s", err)
 	}
 }
 
