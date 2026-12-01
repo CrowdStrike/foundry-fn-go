@@ -287,7 +287,7 @@ func writeResponse(logger *slog.Logger, w http.ResponseWriter, resp Response) er
 }
 
 func writeFile(logger *slog.Logger, r io.ReadCloser, filename string) (string, int, error) {
-	f, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return "", 0, fmt.Errorf("failed to open file: %w", err)
 	}
