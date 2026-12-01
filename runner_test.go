@@ -781,6 +781,39 @@ integer: 1`,
 					fdk.EqualVals(t, http.StatusRequestEntityTooLarge, got.Code)
 				},
 			},
+			{
+				name: "form value over the in-memory limit should be rejected",
+				inputBuff: func() (*bytes.Buffer, string, error) {
+					var b bytes.Buffer
+					w := multipart.NewWriter(&b)
+
+					fw, err := w.CreateFormField("meta")
+					mustNoErr(t, err)
+					_, err = fw.Write([]byte(`{"method":"POST", "url":"/my-endpoint"}`))
+					mustNoErr(t, err)
+
+					// Non-file values are held in memory; over 42 MiB is too large
+					// even though the whole body is under the 100 MiB cap.
+					fw, err = w.CreateFormField("body")
+					mustNoErr(t, err)
+					_, err = fw.Write(bytes.Repeat([]byte("a"), 43<<20))
+					mustNoErr(t, err)
+
+					err = w.Close()
+					if err != nil {
+						return nil, "", err
+					}
+
+					return &b, w.FormDataContentType(), nil
+				},
+				newHandlerFn: newSingleFileHandler,
+				want: func(t *testing.T, resp *http.Response, got fileResp) {
+					t.Helper()
+
+					fdk.EqualVals(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+					fdk.EqualVals(t, http.StatusRequestEntityTooLarge, got.Code)
+				},
+			},
 		}
 
 		for _, tt := range tests {
