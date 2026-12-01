@@ -1074,6 +1074,9 @@ integer: 1`,
 			wantFn func(t *testing.T, resp *http.Response, got respBody)
 		)
 
+		existingFile := filepath.Join(tmp, "existing_file.json")
+		mustNoErr(t, os.WriteFile(existingFile, []byte(`{"a_much_longer":"existing file"}`), 0600))
+
 		tests := []struct {
 			name         string
 			input        inputs
@@ -1173,6 +1176,32 @@ integer: 1`,
 					fdk.EqualVals(t, base64.StdEncoding.EncodeToString(sum[:]), got.SHA256)
 					fdk.EqualVals(t, len(written), got.Size)
 					equalGzipFiles(t, got.Filename, `{"dodgers":"reallystank"}`)
+				},
+			},
+			{
+				name: "POST to an endpoint that returns a sdk.File over an existing longer file should replace its contents",
+				input: inputs{
+					body: newReqBody(t, fileInReq{
+						ContentType:  "application/json",
+						DestFilename: existingFile,
+						V:            `{"short":"json"}`,
+					}),
+					method: "POST",
+					path:   "/file",
+				},
+				newHandlerFn: func(ctx context.Context) fdk.Handler {
+					m := fdk.NewMux()
+					m.Post("/file", fdk.HandleFnOf(newFileHandler))
+					return m
+				},
+				want: func(t *testing.T, resp *http.Response, got respBody) {
+					fdk.EqualVals(t, 201, resp.StatusCode)
+
+					fdk.EqualVals(t, "EftLxQ/2jTMSzzwnO2ra1WmbpuWCED48qqy4zpcTjto=", got.SHA256)
+					fdk.EqualVals(t, 16, got.Size)
+
+					fdk.EqualVals(t, existingFile, got.Filename)
+					equalFiles(t, got.Filename, `{"short":"json"}`)
 				},
 			},
 		}
