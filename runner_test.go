@@ -747,6 +747,40 @@ integer: 1`,
 					fdk.EqualVals(t, "35", got.Body["age"])
 				},
 			},
+			{
+				name: "file input over the size limit should be rejected",
+				inputBuff: func() (*bytes.Buffer, string, error) {
+					var b bytes.Buffer
+					w := multipart.NewWriter(&b)
+
+					fw, err := w.CreateFormField("meta")
+					mustNoErr(t, err)
+					_, err = fw.Write([]byte(`{"method":"POST", "url":"/my-endpoint"}`))
+					mustNoErr(t, err)
+
+					fw, err = w.CreateFormFile("body", "big.txt")
+					mustNoErr(t, err)
+					chunk := bytes.Repeat([]byte("a"), 1<<20)
+					for i := 0; i <= 100; i++ {
+						_, err = fw.Write(chunk)
+						mustNoErr(t, err)
+					}
+
+					err = w.Close()
+					if err != nil {
+						return nil, "", err
+					}
+
+					return &b, w.FormDataContentType(), nil
+				},
+				newHandlerFn: newSingleFileHandler,
+				want: func(t *testing.T, resp *http.Response, got fileResp) {
+					t.Helper()
+
+					fdk.EqualVals(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+					fdk.EqualVals(t, http.StatusRequestEntityTooLarge, got.Code)
+				},
+			},
 		}
 
 		for _, tt := range tests {
