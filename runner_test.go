@@ -1,6 +1,7 @@
 package fdk_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -16,11 +17,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1317,6 +1321,167 @@ type config struct {
 	Err bool   `json:"err"`
 	Str string `json:"string"`
 	Int int    `json:"integer"`
+}
+
+func TestRun_httprunner_SIGTERM(t *testing.T) {
+	if os.Getenv(sigtermChildEnv) != "" {
+		// Child process: run the server with an uncancellable ctx, as the examples do.
+		sleep, _ := time.ParseDuration(os.Getenv(sigtermChildEnv))
+		fdk.Run(context.Background(), func(context.Context, *slog.Logger, fdk.SkipCfg) fdk.Handler {
+			return fdk.HandlerFn(func(context.Context, fdk.Request) fdk.Response {
+				fmt.Fprintln(os.Stderr, sigtermStartedMarker)
+				time.Sleep(sleep)
+				return fdk.Response{Code: http.StatusOK, Body: fdk.JSON("done")}
+			})
+		})
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM cannot be sent on windows")
+	}
+
+	t.Run("in-flight request completes and the server exits", func(t *testing.T) {
+		c := startSIGTERMChild(t, "1s")
+		mustNoErr(t, c.cmd.Process.Signal(syscall.SIGTERM))
+
+		res := <-c.resCh
+		mustNoErr(t, res.err)
+		fdk.EqualVals(t, http.StatusOK, res.code)
+		if !strings.Contains(res.body, `"done"`) {
+			t.Errorf("unexpected response body: %s", res.body)
+		}
+
+		select {
+		case err := <-c.waitErr:
+			if err != nil {
+				t.Fatal("child did not exit cleanly: ", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("child did not exit within the drain timeout")
+		}
+	})
+
+	t.Run("second SIGTERM kills the process during the drain", func(t *testing.T) {
+		c := startSIGTERMChild(t, "1m")
+		mustNoErr(t, c.cmd.Process.Signal(syscall.SIGTERM))
+
+		select {
+		case <-c.shuttingDown:
+		case <-time.After(10 * time.Second):
+			t.Fatal("child never began shutting down")
+		}
+
+		// Repeat the signal: the child restores default handling asynchronously.
+		deadline := time.After(5 * time.Second)
+		for {
+			_ = c.cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case err := <-c.waitErr:
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatal("expected child to be killed by SIGTERM, got: ", err)
+				}
+				ws, ok := exitErr.Sys().(syscall.WaitStatus)
+				if !ok || ws.Signal() != syscall.SIGTERM {
+					t.Fatal("expected child to be killed by SIGTERM, got: ", err)
+				}
+				return
+			case <-deadline:
+				t.Fatal("second SIGTERM did not kill the child")
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	})
+}
+
+const (
+	sigtermChildEnv      = "FDK_TEST_SIGTERM_CHILD_SLEEP"
+	sigtermStartedMarker = "request started"
+)
+
+type sigtermResult struct {
+	code int
+	body string
+	err  error
+}
+
+type sigtermChild struct {
+	cmd          *exec.Cmd
+	resCh        <-chan sigtermResult
+	shuttingDown <-chan struct{}
+	waitErr      <-chan error
+}
+
+// startSIGTERMChild re-runs this test binary as an HTTP runner whose handler
+// sleeps for sleep, and returns once a request is in flight in its handler.
+func startSIGTERMChild(t *testing.T, sleep string) sigtermChild {
+	t.Helper()
+
+	port := newIP(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRun_httprunner_SIGTERM$")
+	cmd.Env = append(os.Environ(), sigtermChildEnv+"="+sleep, "PORT="+port)
+	pr, pw, err := os.Pipe()
+	mustNoErr(t, err)
+	cmd.Stdout, cmd.Stderr = pw, pw
+	mustNoErr(t, cmd.Start())
+	mustNoErr(t, pw.Close())
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	started, shuttingDown, outDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(outDone)
+		defer func() { _ = pr.Close() }()
+		var sawStart, sawShutdown bool
+		for sc := bufio.NewScanner(pr); sc.Scan(); {
+			switch line := sc.Text(); {
+			case !sawStart && line == sigtermStartedMarker:
+				sawStart = true
+				close(started)
+			case !sawShutdown && strings.Contains(line, "shutting down HTTP server"):
+				sawShutdown = true
+				close(shuttingDown)
+			}
+		}
+	}()
+
+	waitErr := make(chan error, 1)
+	go func() {
+		<-outDone
+		waitErr <- cmd.Wait()
+	}()
+
+	addr := "127.0.0.1:" + port
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		conn, err := net.Dial("tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server never came up: ", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	resCh := make(chan sigtermResult, 1)
+	go func() {
+		resp, err := http.Post("http://"+addr, "application/json", strings.NewReader(`{"method":"POST","url":"/"}`))
+		if err != nil {
+			resCh <- sigtermResult{err: err}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		resCh <- sigtermResult{code: resp.StatusCode, body: string(b), err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("request never reached the handler")
+	}
+
+	return sigtermChild{cmd: cmd, resCh: resCh, shuttingDown: shuttingDown, waitErr: waitErr}
 }
 
 func (c config) OK() error {
