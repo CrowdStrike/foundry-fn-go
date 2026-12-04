@@ -1784,33 +1784,59 @@ func decodeJSON(t testing.TB, b []byte, v any) {
 func newServer[CFG fdk.Cfg](ctx context.Context, t *testing.T, newHandlerFn func(context.Context, *slog.Logger, CFG) fdk.Handler) string {
 	t.Helper()
 
-	port := newIP(t)
-	t.Setenv("PORT", port)
+	// The free port from newIP can still be taken before the server binds it,
+	// in which case fdk.Run returns early; retry on a fresh port.
+	for range 3 {
+		port := newIP(t)
+		t.Setenv("PORT", port)
 
-	readyChan := make(chan struct{})
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fdk.Run(ctx, func(ctx context.Context, logger *slog.Logger, cfg CFG) fdk.Handler {
-			h := newHandlerFn(ctx, logger, cfg)
-			close(readyChan)
-			return h
+		srvCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fdk.Run(srvCtx, newHandlerFn)
+		}()
+		// Wait for shutdown so a lingering listener can't hold a port a later test gets.
+		t.Cleanup(func() {
+			cancel()
+			<-done
 		})
-	}()
 
-	select {
-	case <-readyChan:
-	case <-time.After(200 * time.Millisecond):
+		if waitListening(t, "localhost:"+port, done) {
+			return "http://localhost:" + port
+		}
 	}
+	t.Fatal("server failed to bind a port after 3 attempts")
+	return ""
+}
 
-	return "http://localhost:" + port
+// waitListening reports whether addr accepts TCP connections before done closes.
+func waitListening(t *testing.T, addr string, done <-chan struct{}) bool {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-done:
+			return false
+		default:
+		}
+		if conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+			mustNoErr(t, conn.Close())
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("server at %s not accepting connections within 5s", addr)
+	return false
 }
 
 func newIP(t *testing.T) string {
 	t.Helper()
 
-	l, err := net.Listen("tcp", "127.0.0.1:")
+	// Bind the same wildcard address runHTTP listens on (":port"); a 127.0.0.1
+	// bind can succeed on a port a wildcard listener still holds.
+	l, err := net.Listen("tcp", ":0")
 	mustNoErr(t, err)
 	defer func() {
 		mustNoErr(t, l.Close())
