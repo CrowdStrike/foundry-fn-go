@@ -1,0 +1,13 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # Single-case select in runHTTP's shutdown goroutine; SOAR-17510 rewrites it. Drop this rule when it lands.
+      - path: runner_http\.go
+        linters: [staticcheck]
+        text: "S1000:"
+      # String context key for the trace ID; tracked by SOAR-17515. Drop this rule when it lands.
+      - path: runner_http\.go
+        linters: [staticcheck]
+        text: "SA1029:"
