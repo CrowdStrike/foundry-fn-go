@@ -88,7 +88,7 @@ func TestCompressGzipClose(t *testing.T) {
 
 	t.Run("while blocked on a source read should return", func(t *testing.T) {
 		pr, pw := io.Pipe()
-		defer pw.Close()
+		defer func() { _ = pw.Close() }()
 		rc := fdk.CompressGzip(fdk.File{Contents: pr}).Contents
 		go func() { _, _ = rc.Read(make([]byte, 1)) }()
 		time.Sleep(50 * time.Millisecond)
