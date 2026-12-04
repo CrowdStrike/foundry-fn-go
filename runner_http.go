@@ -43,23 +43,26 @@ func runHTTP(ctx context.Context, newHandlerFn func(context.Context, *slog.Logge
 		// WriteTimeout is deliberately unset: it would include handler run time
 		// and cut off long-running functions.
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 
-			logger.Info("shutting down HTTP server...")
-			if err := s.Shutdown(shutdownCtx); err != nil {
-				logger.Error("failed to shutdown server", "err", err)
-			}
+		logger.Info("shutting down HTTP server...")
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			logger.Error("failed to shutdown server", "err", err)
 		}
 	}()
 
 	logger.Info("serving HTTP server on port " + strconv.Itoa(port()))
-	if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("unexpected shutdown of server", "err", err)
+		return
 	}
+	// ListenAndServe returns as soon as Shutdown starts; wait for in-flight requests to drain.
+	<-shutdownDone
 }
 
 func dispatchReq(logger *slog.Logger, handler Handler) http.Handler {
